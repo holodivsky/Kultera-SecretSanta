@@ -1,9 +1,13 @@
 """
 KULTERA Secret Santa — Telegram-бот для книжкового обміну.
 
-Учасниці реєструються (ім'я + бажаний жанр), а в заданий момент (DRAW_AT)
-бот автоматично проводить жеребкування і кожній надсилає, кому вона дарує книгу.
-Ніхто не може витягнути саму себе.
+Як це працює:
+  * Учасниці реєструються: ім'я + @нік, потім побажання щодо книжки.
+  * Після кожної нової учасниці (або виходу) пари перемішуються заново —
+    адміни в будь-який момент бачать актуальний список командою /pairs.
+  * CLOSE_AT (30.11 11:00) — реєстрацію закрито, список остаточний.
+  * DRAW_AT  (30.11 12:00) — кожна учасниця отримує, для кого обирає книжку.
+  * Ніхто не може отримати саму себе.
 """
 
 import asyncio
@@ -24,11 +28,12 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
 # ---------------------------------------------------------------------------
-# Налаштування (через змінні середовища або файл .env поруч із bot.py)
+# Налаштування (змінні середовища або файл .env поруч із bot.py)
 # ---------------------------------------------------------------------------
 
 
@@ -47,18 +52,42 @@ def load_dotenv() -> None:
 load_dotenv()
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-ADMIN_IDS = {
-    int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x
+TZ = ZoneInfo(os.environ.get("TIMEZONE", "Europe/Berlin"))
+
+
+def parse_time(name: str, default: str) -> datetime:
+    return datetime.strptime(os.environ.get(name, default), "%Y-%m-%d %H:%M").replace(
+        tzinfo=TZ
+    )
+
+
+CLOSE_AT = parse_time("CLOSE_AT", "2026-11-30 11:00")  # закриття реєстрації
+DRAW_AT = parse_time("DRAW_AT", "2026-11-30 12:00")  # розсилка пар
+
+# Адміни: Telegram-ніки (з @ або без) та/або числові ID через кому
+_admins_raw = [
+    a.strip() for a in os.environ.get("ADMINS", "").split(",") if a.strip()
+]
+ADMIN_STATIC_IDS = {int(a) for a in _admins_raw if a.lstrip("-").isdigit()}
+ADMIN_USERNAMES = {
+    a.lstrip("@").lower() for a in _admins_raw if not a.lstrip("-").isdigit()
 }
-TZ = ZoneInfo(os.environ.get("TIMEZONE", "Europe/Kyiv"))
-DRAW_AT = datetime.strptime(
-    os.environ.get("DRAW_AT", "2026-11-30 12:00"), "%Y-%m-%d %H:%M"
-).replace(tzinfo=TZ)
+
 DATA_DIR = os.environ.get("DATA_DIR", ".")
 DB_PATH = os.path.join(DATA_DIR, "santa.db")
 
-MAX_NAME_LEN = 60
-MAX_WISH_LEN = 500
+MAX_NAME_LEN = 100
+MAX_WISH_LEN = 1000
+
+KNYGOMAN = (
+    "Замовити можна на Knygoman (https://knygoman.com/) — "
+    "промокод KULTERA дає знижку 5% 📚🎁"
+)
+
+MONTHS = [
+    "", "січня", "лютого", "березня", "квітня", "травня", "червня",
+    "липня", "серпня", "вересня", "жовтня", "листопада", "грудня",
+]
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
@@ -66,7 +95,12 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("santa")
 
-DRAW_LOCK = asyncio.Lock()
+ANNOUNCE_LOCK = asyncio.Lock()
+
+
+def human_time(dt: datetime) -> str:
+    return f"{dt.day} {MONTHS[dt.month]} о {dt:%H:%M}"
+
 
 # ---------------------------------------------------------------------------
 # База даних
@@ -97,12 +131,36 @@ def init_db() -> None:
                 receiver_id INTEGER NOT NULL,
                 notified    INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS admins (
+                user_id INTEGER PRIMARY KEY
+            );
             CREATE TABLE IF NOT EXISTS meta (
                 key   TEXT PRIMARY KEY,
                 value TEXT
             );
             """
         )
+
+
+def get_meta(key: str) -> bool:
+    with closing(db()) as conn:
+        return conn.execute("SELECT 1 FROM meta WHERE key = ?", (key,)).fetchone() is not None
+
+
+def set_meta(key: str) -> None:
+    with closing(db()) as conn, conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
+            (key, datetime.now(TZ).isoformat()),
+        )
+
+
+def is_closed() -> bool:
+    return get_meta("closed")
+
+
+def is_announced() -> bool:
+    return get_meta("announced")
 
 
 def get_participant(user_id: int):
@@ -114,15 +172,11 @@ def get_participant(user_id: int):
 
 def upsert_participant(user_id: int, username, **fields) -> None:
     with closing(db()) as conn, conn:
-        exists = conn.execute(
-            "SELECT 1 FROM participants WHERE user_id = ?", (user_id,)
-        ).fetchone()
-        if not exists:
-            conn.execute(
-                "INSERT INTO participants (user_id, username, step, created_at) "
-                "VALUES (?, ?, 'name', ?)",
-                (user_id, username, datetime.now(TZ).isoformat()),
-            )
+        conn.execute(
+            "INSERT OR IGNORE INTO participants (user_id, username, step, created_at) "
+            "VALUES (?, ?, 'name', ?)",
+            (user_id, username, datetime.now(TZ).isoformat()),
+        )
         fields["username"] = username
         cols = ", ".join(f"{k} = ?" for k in fields)
         conn.execute(
@@ -133,27 +187,29 @@ def upsert_participant(user_id: int, username, **fields) -> None:
 
 def delete_participant(user_id: int) -> bool:
     with closing(db()) as conn, conn:
-        cur = conn.execute("DELETE FROM participants WHERE user_id = ?", (user_id,))
-        return cur.rowcount > 0
+        return conn.execute(
+            "DELETE FROM participants WHERE user_id = ?", (user_id,)
+        ).rowcount > 0
 
 
-def all_participants():
+def registered_participants():
+    """Учасниці, які хоч раз повністю заповнили анкету (ім'я + побажання)."""
     with closing(db()) as conn:
         return conn.execute(
-            "SELECT * FROM participants ORDER BY created_at"
+            "SELECT * FROM participants WHERE name IS NOT NULL AND wish IS NOT NULL "
+            "ORDER BY created_at"
         ).fetchall()
 
 
-def is_drawn() -> bool:
+def unfinished_participants():
     with closing(db()) as conn:
-        return (
-            conn.execute("SELECT 1 FROM meta WHERE key = 'drawn_at'").fetchone()
-            is not None
-        )
+        return conn.execute(
+            "SELECT * FROM participants WHERE name IS NULL OR wish IS NULL"
+        ).fetchall()
 
 
 def get_assignment(giver_id: int):
-    """Повертає рядок учасниці, якій дарує giver_id (або None)."""
+    """Учасниця, для якої обирає книжку giver_id (або None)."""
     with closing(db()) as conn:
         return conn.execute(
             "SELECT p.* FROM pairs x JOIN participants p ON p.user_id = x.receiver_id "
@@ -162,47 +218,169 @@ def get_assignment(giver_id: int):
         ).fetchone()
 
 
+def all_pairs():
+    with closing(db()) as conn:
+        return conn.execute(
+            "SELECT g.name AS g_name, g.username AS g_user, "
+            "       r.name AS r_name, r.username AS r_user "
+            "FROM pairs x "
+            "JOIN participants g ON g.user_id = x.giver_id "
+            "JOIN participants r ON r.user_id = x.receiver_id "
+            "ORDER BY g.created_at"
+        ).fetchall()
+
+
 # ---------------------------------------------------------------------------
-# Жеребкування
+# Пари
 # ---------------------------------------------------------------------------
 
 
 def make_pairs(user_ids):
     """
-    Перемішує учасниць у одне велике коло: кожна дарує наступній.
-    Гарантує, що ніхто не отримає саму себе (за умови, що учасниць >= 2).
+    Перемішує учасниць в одне коло: кожна дарує наступній.
+    Ніхто не отримує саму себе (за умови, що учасниць >= 2).
     """
     ids = list(user_ids)
     if len(ids) < 2:
-        raise ValueError("Потрібно щонайменше 2 учасниці")
+        return []
     random.SystemRandom().shuffle(ids)
     return [(ids[i], ids[(i + 1) % len(ids)]) for i in range(len(ids))]
 
 
-def assignment_text(receiver) -> str:
-    return (
-        "🎄📚 <b>Жеребкування KULTERA Secret Santa відбулося!</b>\n\n"
-        f"Ти даруєш книгу для: <b>{html.escape(receiver['name'])}</b>\n\n"
-        f"✨ Її побажання:\n<i>{html.escape(receiver['wish'])}</i>\n\n"
-        "Тримай це в секреті 🤫\n"
-        "Нагадати, кому даруєш, можна командою /whom"
-    )
+def reshuffle() -> None:
+    """Генерує нові пари з усіх зареєстрованих. Лише до закриття реєстрації."""
+    if is_closed():
+        return
+    pairs = make_pairs(p["user_id"] for p in registered_participants())
+    with closing(db()) as conn, conn:
+        conn.execute("DELETE FROM pairs")
+        conn.executemany(
+            "INSERT INTO pairs (giver_id, receiver_id) VALUES (?, ?)", pairs
+        )
+    log.info("Пари перемішано: %d учасниць", len(pairs))
+
+
+# ---------------------------------------------------------------------------
+# Адміни
+# ---------------------------------------------------------------------------
+
+
+def is_admin(user) -> bool:
+    if user is None:
+        return False
+    if user.id in ADMIN_STATIC_IDS:
+        return True
+    return bool(user.username) and user.username.lower() in ADMIN_USERNAMES
+
+
+def admin_chat_ids():
+    with closing(db()) as conn:
+        stored = {r["user_id"] for r in conn.execute("SELECT user_id FROM admins")}
+    return stored | ADMIN_STATIC_IDS
+
+
+async def remember_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Запам'ятовує chat_id адмінів, щоб бот міг сам їм писати."""
+    user = update.effective_user
+    if is_admin(user):
+        with closing(db()) as conn, conn:
+            conn.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (user.id,))
 
 
 async def notify_admins(app: Application, text: str) -> None:
-    for admin_id in ADMIN_IDS:
+    for chat_id in admin_chat_ids():
+        for chunk in split_message(text):
+            try:
+                await app.bot.send_message(chat_id, chunk, parse_mode=ParseMode.HTML)
+            except TelegramError as e:
+                log.warning("Не вдалося написати адміну %s: %s", chat_id, e)
+
+
+def split_message(text: str, limit: int = 4000):
+    chunks, current = [], ""
+    for line in text.split("\n"):
+        if len(current) + len(line) + 1 > limit:
+            chunks.append(current)
+            current = ""
+        current += line + "\n"
+    if current.strip():
+        chunks.append(current)
+    return chunks
+
+
+def person(name, username) -> str:
+    """Ім'я учасниці + її @нік з Telegram, якщо його ще немає в імені."""
+    text = name or "—"
+    if username and f"@{username}".lower() not in text.lower():
+        text += f" (@{username})"
+    return html.escape(text)
+
+
+def pairs_text() -> str:
+    pairs = all_pairs()
+    if is_closed():
+        status = "🔒 Реєстрацію закрито — список остаточний."
+    else:
+        status = (
+            f"🟢 Реєстрація відкрита до {human_time(CLOSE_AT)}. "
+            "З кожною новою учасницею пари перемішуються заново."
+        )
+    if not pairs:
+        return (
+            f"<b>🎁 Хто кому дарує</b>\n\nПоки що пар немає — потрібно щонайменше "
+            f"2 учасниці (зараз: {len(registered_participants())}).\n\n{status}"
+        )
+    lines = [f"<b>🎁 Хто кому дарує ({len(pairs)}):</b>\n"]
+    for i, p in enumerate(pairs, 1):
+        lines.append(
+            f"{i}. {person(p['g_name'], p['g_user'])} → "
+            f"<b>{person(p['r_name'], p['r_user'])}</b>"
+        )
+    lines.append(f"\n{status}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Закриття реєстрації і розсилка
+# ---------------------------------------------------------------------------
+
+
+def assignment_text(receiver) -> str:
+    return (
+        "🎁 Настав час! Ти — Таємна Санта для:\n"
+        f"<b>{person(receiver['name'], receiver['username'])}</b>\n\n"
+        f"✨ Її побажання:\n<i>{html.escape(receiver['wish'])}</i>\n\n"
+        f"Обери для неї книжку українською. {KNYGOMAN}\n\n"
+        "Тримай це в секреті 🤫"
+    )
+
+
+async def close_registration(app: Application) -> None:
+    if is_closed():
+        return
+    set_meta("closed")
+    log.info("Реєстрацію закрито")
+
+    await notify_admins(
+        app,
+        "🔒 <b>Реєстрацію закрито!</b>\n"
+        f"О {DRAW_AT:%H:%M} учасниці отримають свої пари.\n\n" + pairs_text(),
+    )
+    for p in unfinished_participants():
         try:
-            await app.bot.send_message(admin_id, text, parse_mode=ParseMode.HTML)
-        except TelegramError as e:
-            log.warning("Не вдалося написати адміну %s: %s", admin_id, e)
+            await app.bot.send_message(
+                p["user_id"],
+                "На жаль, реєстрацію вже закрито, а твою анкету не було "
+                "завершено 😔 Звернись до організаторок клубу KULTERA.",
+            )
+        except TelegramError:
+            pass
 
 
 async def send_assignments(app: Application):
-    """Надсилає пари всім, кому ще не надіслано. Повертає (ок, список невдалих)."""
+    """Надсилає пари всім, кому ще не надіслано. Повертає (к-сть, невдалі)."""
     with closing(db()) as conn:
-        rows = conn.execute(
-            "SELECT giver_id FROM pairs WHERE notified = 0"
-        ).fetchall()
+        rows = conn.execute("SELECT giver_id FROM pairs WHERE notified = 0").fetchall()
 
     sent, failed = 0, []
     for row in rows:
@@ -235,165 +413,169 @@ async def send_assignments(app: Application):
     return sent, failed
 
 
-async def perform_draw(app: Application) -> str:
-    async with DRAW_LOCK:
-        if is_drawn():
-            return "Жеребкування вже було проведено раніше."
+async def announce(app: Application) -> None:
+    async with ANNOUNCE_LOCK:
+        if is_announced():
+            return
+        await close_registration(app)
+        set_meta("announced")
 
-        people = [p for p in all_participants() if p["step"] == "done"]
-        unfinished = [p for p in all_participants() if p["step"] != "done"]
-
-        if len(people) < 2:
-            msg = (
-                f"⚠️ Жеребкування не відбулося: зареєстровано лише {len(people)} "
-                "учасниць (потрібно щонайменше 2). Після реєстрації запустіть "
-                "<code>/draw now</code> вручну."
-            )
-            await notify_admins(app, msg)
-            return msg
-
-        pairs = make_pairs(p["user_id"] for p in people)
-        with closing(db()) as conn, conn:
-            conn.executemany(
-                "INSERT INTO pairs (giver_id, receiver_id) VALUES (?, ?)", pairs
-            )
-            conn.execute(
-                "INSERT INTO meta (key, value) VALUES ('drawn_at', ?)",
-                (datetime.now(TZ).isoformat(),),
-            )
-        log.info("Жеребкування проведено: %d учасниць", len(pairs))
+    total = len(all_pairs())
+    if total == 0:
+        await notify_admins(
+            app, "⚠️ Розсилки не було: зареєструвалось менше 2 учасниць."
+        )
+        return
 
     sent, failed = await send_assignments(app)
-
-    for p in unfinished:
-        try:
-            await app.bot.send_message(
-                p["user_id"],
-                "На жаль, реєстрацію вже закрито, а твою анкету не було завершено 😔 "
-                "Звернись до організаторок клубу KULTERA.",
-            )
-        except TelegramError:
-            pass
-
-    report = (
-        f"✅ Жеребкування завершено!\nУчасниць: {len(pairs)}\n"
-        f"Повідомлень надіслано: {sent}"
-    )
+    report = f"✅ <b>Пари розіслано!</b>\nУчасниць: {total}, надіслано: {sent}"
     if failed:
         report += (
             "\n\n⚠️ Не вдалося надіслати (заблокували бота): "
             + html.escape(", ".join(failed))
-            + "\nКоли вони напишуть боту /start — отримають пару, "
-            "або запустіть /resend."
+            + "\nЯк тільки вони напишуть боту /start — отримають свою пару. "
+            "Або спробуй /resend."
         )
-    if unfinished:
-        report += f"\n\nНе завершили анкету (не беруть участі): {len(unfinished)}"
     await notify_admins(app, report)
-    return report
 
 
-async def scheduled_draw(context: ContextTypes.DEFAULT_TYPE) -> None:
-    await perform_draw(context.application)
+async def job_close(context: ContextTypes.DEFAULT_TYPE) -> None:
+    await close_registration(context.application)
+
+
+async def job_announce(context: ContextTypes.DEFAULT_TYPE) -> None:
+    await announce(context.application)
 
 
 # ---------------------------------------------------------------------------
 # Хендлери для учасниць
 # ---------------------------------------------------------------------------
 
+START_TEXT = (
+    "Привіт! 🎄📚\n"
+    "Раді, що ти з нами на KULTERA Secret Santa - нашому книжковому обміні ✨\n\n"
+    "Спершу познайомимося: напиши, будь ласка, як до тебе звертатися, "
+    "і свій @нік у Telegram.\n\n"
+    f"{human_time(DRAW_AT)} ми розподілимо учасниць і напишемо тобі, "
+    "для кого ти обиратимеш книжку 🎁"
+)
 
-def draw_time_str() -> str:
-    return DRAW_AT.strftime("%d.%m о %H:%M")
+WISH_PROMPT = (
+    "Супер, {name}, ти в грі! 🎄📚\n\n"
+    "Щоб твоєму Таємному Санті було легше обрати для тебе книжку, напиши "
+    "кілька слів про свої вподобання: які жанри й автори любиш, що хотіла б "
+    "прочитати, а що вже маєш або точно не хочеш отримати.\n\n"
+    "Книжку обиратимемо українською 💛"
+)
+
+DONE_TEXT = (
+    "Дякую, записали твої побажання! 💛\n\n"
+    "Коли отримаєш ім'я своєї учасниці, обери для неї книжку українською. "
+    + KNYGOMAN
+)
+
+
+def display_name(text: str) -> str:
+    """'Оля @olya_reads' -> 'Оля' (для звертання)."""
+    words = [w for w in text.split() if not w.startswith("@")]
+    name = " ".join(words).strip(" ,;-–—")
+    return name or text
 
 
 def profile_text(p) -> str:
     return (
-        f"👤 Ім'я: <b>{html.escape(p['name'] or '—')}</b>\n"
-        f"📚 Побажання: <i>{html.escape(p['wish'] or '—')}</i>"
+        f"👤 {html.escape(p['name'] or '—')}\n"
+        f"📚 <i>{html.escape(p['wish'] or '—')}</i>"
     )
 
 
-async def show_after_draw(update: Update) -> None:
-    receiver = get_assignment(update.effective_user.id)
-    if receiver:
-        await update.message.reply_html(assignment_text(receiver))
-        with closing(db()) as conn, conn:
-            conn.execute(
-                "UPDATE pairs SET notified = 1 WHERE giver_id = ?",
-                (update.effective_user.id,),
-            )
-    else:
+def admin_hint(user) -> str:
+    return "\n\n👑 Ти адмінка: /pairs — хто кому дарує" if is_admin(user) else ""
+
+
+async def reply_closed(update: Update) -> None:
+    """Відповідь будь-кому після закриття реєстрації."""
+    user = update.effective_user
+    if is_announced():
+        receiver = get_assignment(user.id)
+        if receiver:
+            await update.message.reply_html(assignment_text(receiver))
+            with closing(db()) as conn, conn:
+                conn.execute(
+                    "UPDATE pairs SET notified = 1 WHERE giver_id = ?", (user.id,)
+                )
+            return
+    elif get_assignment(user.id):
         await update.message.reply_text(
-            "Жеребкування вже відбулося, реєстрацію закрито 🎄\n"
-            "Якщо вважаєш, що це помилка — звернись до організаторок клубу KULTERA."
+            "Реєстрацію закрито ✨ "
+            f"{human_time(DRAW_AT)} я напишу, для кого ти обиратимеш книжку 🎁"
+            + admin_hint(user)
         )
+        return
+    await update.message.reply_text(
+        "На жаль, реєстрацію вже закрито 😔 "
+        "Якщо це помилка — звернись до організаторок клубу KULTERA." + admin_hint(user)
+    )
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if is_drawn():
-        await show_after_draw(update)
+    if is_closed():
+        await reply_closed(update)
         return
-
     user = update.effective_user
     p = get_participant(user.id)
     if p and p["step"] == "done":
         await update.message.reply_html(
             "Ти вже зареєстрована ✨\n\n"
             f"{profile_text(p)}\n\n"
-            f"Жеребкування — <b>{draw_time_str()}</b>, я сама тобі напишу.\n"
-            "Змінити анкету: /edit"
+            f"{human_time(DRAW_AT)} я напишу, для кого ти обиратимеш книжку 🎁\n"
+            "Змінити анкету: /edit" + admin_hint(user)
         )
         return
-
     upsert_participant(user.id, user.username, step="name")
-    await update.message.reply_html(
-        "Привіт! 🎄📚 Це <b>KULTERA Secret Santa</b> — книжковий обмін "
-        "нашого клубу.\n\n"
-        "Ти заповнюєш коротку анкету, а "
-        f"<b>{draw_time_str()}</b> я випадково розподілю учасниць, і кожна "
-        "дізнається, кому даруватиме книгу.\n\n"
-        "Як тебе звати? Напиши ім'я (і прізвище, якщо в клубі є тезки)."
-    )
+    await update.message.reply_text(START_TEXT + admin_hint(user))
 
 
 async def cmd_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if is_drawn():
-        await update.message.reply_text(
-            "Жеребкування вже відбулося, анкету змінити не можна 🙈"
-        )
+    if is_closed():
+        await update.message.reply_text("Реєстрацію закрито, анкету змінити вже не можна 🙈")
         return
     user = update.effective_user
     upsert_participant(user.id, user.username, step="name")
-    await update.message.reply_text("Добре, заповнимо заново ✍️\nЯк тебе звати?")
+    await update.message.reply_text(
+        "Добре, заповнимо заново ✍️\n"
+        "Напиши, як до тебе звертатися, і свій @нік у Telegram."
+    )
 
 
 async def cmd_me(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     p = get_participant(update.effective_user.id)
-    if not p or p["step"] != "done":
-        await update.message.reply_text(
-            "Ти ще не завершила реєстрацію. Натисни /start 🙂"
-        )
+    if not p or not p["wish"]:
+        await update.message.reply_text("Ти ще не завершила реєстрацію. Натисни /start 🙂")
         return
-    await update.message.reply_html(
-        f"Твоя анкета:\n\n{profile_text(p)}\n\nЗмінити: /edit"
-    )
+    extra = "" if is_closed() else "\n\nЗмінити: /edit"
+    await update.message.reply_html(f"Твоя анкета:\n\n{profile_text(p)}{extra}")
 
 
 async def cmd_whom(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_drawn():
-        await update.message.reply_html(
-            f"Жеребкування ще не було — воно відбудеться <b>{draw_time_str()}</b> ⏳"
+    if not is_announced():
+        await update.message.reply_text(
+            f"Ще трохи терпіння ⏳ {human_time(DRAW_AT)} я напишу, "
+            "для кого ти обиратимеш книжку 🎁"
         )
         return
-    await show_after_draw(update)
+    await reply_closed(update)
 
 
 async def cmd_leave(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if is_drawn():
+    if is_closed():
         await update.message.reply_text(
-            "Жеребкування вже відбулося, вийти не можна — тебе вже хтось чекає 🎁"
+            "Реєстрацію вже закрито — тебе вже хтось чекає 🎁 "
+            "Якщо щось трапилось, напиши організаторкам."
         )
         return
     if delete_participant(update.effective_user.id):
+        reshuffle()
         await update.message.reply_text(
             "Тебе видалено зі списку учасниць. Передумаєш — натисни /start 💛"
         )
@@ -407,24 +589,23 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/start — зареєструватися\n"
         "/me — моя анкета\n"
         "/edit — змінити анкету\n"
-        "/whom — кому я дарую (після жеребкування)\n"
-        "/leave — вийти з гри (до жеребкування)\n\n"
-        f"Жеребкування: <b>{draw_time_str()}</b>"
+        "/whom — для кого я обираю книжку\n"
+        "/leave — вийти з гри\n\n"
+        f"Реєстрація до: <b>{human_time(CLOSE_AT)}</b>\n"
+        f"Розподіл: <b>{human_time(DRAW_AT)}</b>"
     )
-    if update.effective_user.id in ADMIN_IDS:
+    if is_admin(update.effective_user):
         text += (
-            "\n\n<b>Для адмінів:</b>\n"
-            "/list — список учасниць\n"
-            "/remove &lt;id&gt; — видалити учасницю\n"
-            "/draw now — провести жеребкування зараз\n"
+            "\n\n👑 <b>Для адмінок:</b>\n"
+            "/pairs — хто кому дарує\n"
             "/resend — повторно надіслати пари тим, кому не дійшло"
         )
     await update.message.reply_html(text)
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if is_drawn():
-        await show_after_draw(update)
+    if is_closed():
+        await reply_closed(update)
         return
 
     user = update.effective_user
@@ -438,16 +619,11 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if p["step"] == "name":
         if not text or len(text) > MAX_NAME_LEN:
             await update.message.reply_text(
-                f"Напиши, будь ласка, ім'я (до {MAX_NAME_LEN} символів)."
+                f"Напиши, будь ласка, ім'я і @нік (до {MAX_NAME_LEN} символів)."
             )
             return
         upsert_participant(user.id, user.username, name=text, step="wish")
-        await update.message.reply_html(
-            f"Приємно познайомитись, <b>{html.escape(text)}</b>! 💛\n\n"
-            "Тепер напиши, <b>книгу якого жанру</b> ти хочеш отримати.\n"
-            "Можеш додати деталі: улюблені автори, мова, чого точно не хочеш, "
-            "що вже маєш тощо."
-        )
+        await update.message.reply_text(WISH_PROMPT.format(name=display_name(text)))
         return
 
     if p["step"] == "wish":
@@ -456,18 +632,15 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 f"Напиши, будь ласка, побажання (до {MAX_WISH_LEN} символів)."
             )
             return
+        is_new = p["wish"] is None
         upsert_participant(user.id, user.username, wish=text, step="done")
-        p = get_participant(user.id)
-        await update.message.reply_html(
-            "Готово, ти в грі! 🎉\n\n"
-            f"{profile_text(p)}\n\n"
-            f"<b>{draw_time_str()}</b> я напишу тобі, кому ти даруєш книгу.\n"
-            "Змінити анкету: /edit · Вийти: /leave"
-        )
+        if is_new:
+            reshuffle()
+        await update.message.reply_text(DONE_TEXT)
         return
 
     await update.message.reply_text(
-        "Ти вже зареєстрована ✨ Подивитись анкету: /me · Змінити: /edit"
+        "Ти вже зареєстрована ✨ Анкета: /me · Змінити: /edit"
     )
 
 
@@ -478,7 +651,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 def admin_only(func):
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if update.effective_user.id not in ADMIN_IDS:
+        if not is_admin(update.effective_user):
             await update.message.reply_text("Ця команда лише для організаторок 🙂")
             return
         return await func(update, context)
@@ -486,92 +659,30 @@ def admin_only(func):
     return wrapper
 
 
-async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_html(
-        f"Твій Telegram ID: <code>{update.effective_user.id}</code>"
-    )
-
-
 @admin_only
-async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    people = all_participants()
-    done = [p for p in people if p["step"] == "done"]
-    pending = [p for p in people if p["step"] != "done"]
-
-    lines = [f"<b>Зареєстровано: {len(done)}</b>"]
-    for i, p in enumerate(done, 1):
-        uname = f" @{p['username']}" if p["username"] else ""
-        lines.append(
-            f"{i}. {html.escape(p['name'])}{html.escape(uname)} — "
-            f"<i>{html.escape(p['wish'])}</i> [<code>{p['user_id']}</code>]"
-        )
-    if pending:
-        lines.append(f"\n<b>Не завершили анкету: {len(pending)}</b>")
-        for p in pending:
-            uname = f"@{p['username']}" if p["username"] else ""
-            lines.append(
-                f"• {html.escape(p['name'] or '(без імені)')} {html.escape(uname)} "
-                f"[<code>{p['user_id']}</code>]"
-            )
-    lines.append(
-        "\nЖеребкування: "
-        + ("✅ проведено" if is_drawn() else f"⏳ {draw_time_str()}")
-    )
-
-    # Telegram обмежує повідомлення 4096 символами — ріжемо на шматки
-    chunk = ""
-    for line in lines:
-        if len(chunk) + len(line) + 1 > 4000:
-            await update.message.reply_html(chunk)
-            chunk = ""
-        chunk += line + "\n"
-    if chunk:
+async def cmd_pairs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    for chunk in split_message(pairs_text()):
         await update.message.reply_html(chunk)
 
 
 @admin_only
-async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if is_drawn():
-        await update.message.reply_text("Після жеребкування видаляти не можна.")
-        return
-    if not context.args or not context.args[0].lstrip("-").isdigit():
-        await update.message.reply_html(
-            "Використання: <code>/remove 123456789</code> (ID видно в /list)"
-        )
-        return
-    uid = int(context.args[0])
-    if delete_participant(uid):
-        await update.message.reply_text(f"Учасницю {uid} видалено.")
-    else:
-        await update.message.reply_text("Такої учасниці немає.")
-
-
-@admin_only
-async def cmd_draw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if is_drawn():
-        await update.message.reply_text("Жеребкування вже проведено.")
-        return
-    if not context.args or context.args[0].lower() != "now":
-        await update.message.reply_html(
-            f"Автоматичне жеребкування: <b>{draw_time_str()}</b>.\n"
-            "Щоб провести його <b>прямо зараз</b> (реєстрацію буде закрито), "
-            "надішли <code>/draw now</code>"
-        )
-        return
-    await update.message.reply_text("Запускаю жеребкування… 🎲")
-    await perform_draw(context.application)  # звіт прийде всім адмінам
-
-
-@admin_only
 async def cmd_resend(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_drawn():
-        await update.message.reply_text("Жеребкування ще не було.")
+    if not is_announced():
+        await update.message.reply_text(
+            f"Пари ще не розсилались — це станеться {human_time(DRAW_AT)}."
+        )
         return
     sent, failed = await send_assignments(context.application)
     msg = f"Надіслано повторно: {sent}"
     if failed:
         msg += "\nВсе ще не вдалося: " + ", ".join(failed)
     await update.message.reply_text(msg)
+
+
+async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_html(
+        f"Твій Telegram ID: <code>{update.effective_user.id}</code>"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -585,48 +696,58 @@ async def post_init(app: Application) -> None:
             BotCommand("start", "Зареєструватися"),
             BotCommand("me", "Моя анкета"),
             BotCommand("edit", "Змінити анкету"),
-            BotCommand("whom", "Кому я дарую"),
+            BotCommand("whom", "Для кого я обираю книжку"),
             BotCommand("leave", "Вийти з гри"),
             BotCommand("help", "Допомога"),
         ]
     )
 
     now = datetime.now(TZ)
-    if is_drawn():
-        log.info("Жеребкування вже було. Дісилаю тим, кому не дійшло.")
-        await send_assignments(app)
-    elif now >= DRAW_AT:
-        log.info("Час жеребкування минув під час простою — проводжу зараз.")
-        await perform_draw(app)
-    else:
-        app.job_queue.run_once(scheduled_draw, when=DRAW_AT, name="draw")
-        log.info("Жеребкування заплановано на %s", DRAW_AT.isoformat())
+    # Якщо бот був вимкнений у потрібний момент — надолужуємо одразу
+    if now >= CLOSE_AT:
+        await close_registration(app)
+    if now >= DRAW_AT:
+        if is_announced():
+            await send_assignments(app)  # дісилаємо тим, кому не дійшло
+        else:
+            await announce(app)
+
+    if now < CLOSE_AT:
+        app.job_queue.run_once(job_close, when=CLOSE_AT, name="close")
+    if now < DRAW_AT:
+        app.job_queue.run_once(job_announce, when=DRAW_AT, name="announce")
+    log.info(
+        "Закриття реєстрації: %s, розсилка: %s (%s)",
+        CLOSE_AT.strftime("%d.%m %H:%M"),
+        DRAW_AT.strftime("%d.%m %H:%M"),
+        TZ.key,
+    )
 
 
 def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("Не задано BOT_TOKEN")
-    if not ADMIN_IDS:
-        log.warning("ADMIN_IDS не задано — адмін-команди недоступні")
+    if not (ADMIN_STATIC_IDS or ADMIN_USERNAMES):
+        log.warning("ADMINS не задано — команда /pairs нікому не доступна")
 
     init_db()
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
 
     private = filters.ChatType.PRIVATE
-    app.add_handler(CommandHandler("start", cmd_start, filters=private))
-    app.add_handler(CommandHandler("edit", cmd_edit, filters=private))
-    app.add_handler(CommandHandler("me", cmd_me, filters=private))
-    app.add_handler(CommandHandler("whom", cmd_whom, filters=private))
-    app.add_handler(CommandHandler("leave", cmd_leave, filters=private))
-    app.add_handler(CommandHandler("help", cmd_help, filters=private))
-    app.add_handler(CommandHandler("myid", cmd_myid, filters=private))
-    app.add_handler(CommandHandler("list", cmd_list, filters=private))
-    app.add_handler(CommandHandler("remove", cmd_remove, filters=private))
-    app.add_handler(CommandHandler("draw", cmd_draw, filters=private))
-    app.add_handler(CommandHandler("resend", cmd_resend, filters=private))
-    app.add_handler(
-        MessageHandler(private & filters.TEXT & ~filters.COMMAND, on_text)
-    )
+    app.add_handler(TypeHandler(Update, remember_admin), group=-1)
+    for name, handler in [
+        ("start", cmd_start),
+        ("edit", cmd_edit),
+        ("me", cmd_me),
+        ("whom", cmd_whom),
+        ("leave", cmd_leave),
+        ("help", cmd_help),
+        ("myid", cmd_myid),
+        ("pairs", cmd_pairs),
+        ("resend", cmd_resend),
+    ]:
+        app.add_handler(CommandHandler(name, handler, filters=private))
+    app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, on_text))
 
     log.info("Бот запущено")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
