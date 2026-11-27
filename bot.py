@@ -601,7 +601,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "\n\n👑 <b>Для адмінів:</b>\n"
             "/pairs — хто кому дарує\n"
             "/resend — повторно надіслати пари тим, кому не дійшло\n"
-            "/reset — очистити всі анкети (для тестів, до закриття)"
+            "/reset — очистити всі анкети (для тестів)"
         )
     await update.message.reply_html(text)
 
@@ -670,20 +670,19 @@ async def cmd_pairs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 @admin_only
 async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Повністю очищає анкети й пари (для тестів). Лише до закриття реєстрації."""
-    if is_closed():
-        await update.message.reply_text("Реєстрацію вже закрито — очищати не можна.")
-        return
+    """Повністю очищає анкети, пари і статус закриття/розсилки (для тестів)."""
     if not context.args or context.args[0].lower() not in ("так", "yes"):
         await update.message.reply_html(
             f"⚠️ Це видалить <b>усі анкети ({len(registered_participants())})</b> "
-            "і пари без можливості відновлення.\n\n"
+            "і пари без можливості відновлення, а реєстрація знову відкриється.\n\n"
             "Якщо впевнений — надішли <code>/reset так</code>"
         )
         return
     with closing(db()) as conn, conn:
         conn.execute("DELETE FROM pairs")
         conn.execute("DELETE FROM participants")
+        conn.execute("DELETE FROM meta")
+    schedule_jobs(context.application)
     log.info("База очищена адміном %s", update.effective_user.id)
     await update.message.reply_text("🧹 Готово: усі анкети й пари видалено.")
 
@@ -713,6 +712,18 @@ async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 # ---------------------------------------------------------------------------
 
 
+def schedule_jobs(app: Application) -> None:
+    """(Пере)ставить у розклад закриття реєстрації і розсилку, якщо вони ще попереду."""
+    now = datetime.now(TZ)
+    for name in ("close", "announce"):
+        for job in app.job_queue.get_jobs_by_name(name):
+            job.schedule_removal()
+    if now < CLOSE_AT:
+        app.job_queue.run_once(job_close, when=CLOSE_AT, name="close")
+    if now < DRAW_AT:
+        app.job_queue.run_once(job_announce, when=DRAW_AT, name="announce")
+
+
 async def post_init(app: Application) -> None:
     await app.bot.set_my_commands(
         [
@@ -735,10 +746,7 @@ async def post_init(app: Application) -> None:
         else:
             await announce(app)
 
-    if now < CLOSE_AT:
-        app.job_queue.run_once(job_close, when=CLOSE_AT, name="close")
-    if now < DRAW_AT:
-        app.job_queue.run_once(job_announce, when=DRAW_AT, name="announce")
+    schedule_jobs(app)
     log.info(
         "Закриття реєстрації: %s, розсилка: %s (%s)",
         CLOSE_AT.strftime("%d.%m %H:%M"),
