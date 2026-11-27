@@ -79,11 +79,6 @@ DB_PATH = os.path.join(DATA_DIR, "santa.db")
 MAX_NAME_LEN = 100
 MAX_WISH_LEN = 1000
 
-KNYGOMAN = (
-    "Замовити можна на Knygoman (https://knygoman.com/) — "
-    "промокод KULTERA дає знижку 5% 📚🎁"
-)
-
 MONTHS = [
     "", "січня", "лютого", "березня", "квітня", "травня", "червня",
     "липня", "серпня", "вересня", "жовтня", "листопада", "грудня",
@@ -347,11 +342,14 @@ def pairs_text() -> str:
 
 def assignment_text(receiver) -> str:
     return (
-        "🎁 Настав час! Ти — Таємна Санта для:\n"
-        f"<b>{person(receiver['name'], receiver['username'])}</b>\n\n"
-        f"✨ Її побажання:\n<i>{html.escape(receiver['wish'])}</i>\n\n"
-        f"Обери для неї книжку українською. {KNYGOMAN}\n\n"
-        "Тримай це в секреті 🤫"
+        f"Твоя учасниця для Secret Santa -💫 {html.escape(receiver['name'])} 💫\n\n"
+        "Її книжкові побажання:\n"
+        f"{html.escape(receiver['wish'])} 📚\n\n"
+        "Підготуй подарунок і гарно його запакуй 🎀  Сподіваємося, її побажання "
+        "допоможуть знайти саме ту ✨\n\n"
+        "Замовити можна на Knygoman. Промокод KULTERA дає знижку 5%.\n\n"
+        "Якщо не зможеш прийти на обмін, напиши @gospodi6 або @alyona_saltykova: "
+        "ми передамо твій подарунок, а твій передамо тобі пізніше."
     )
 
 
