@@ -20,7 +20,7 @@ from contextlib import closing
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from telegram import BotCommand, Update
+from telegram import BotCommand, BotCommandScopeChat, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
@@ -135,6 +135,9 @@ def init_db() -> None:
             );
             """
         )
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(admins)")]
+        if "username" not in cols:
+            conn.execute("ALTER TABLE admins ADD COLUMN username TEXT")
 
 
 def get_meta(key: str) -> bool:
@@ -269,17 +272,65 @@ def is_admin(user) -> bool:
 
 
 def admin_chat_ids():
+    """chat_id тих, хто зараз є в ADMINS (колишніх адмінів відкидаємо)."""
     with closing(db()) as conn:
-        stored = {r["user_id"] for r in conn.execute("SELECT user_id FROM admins")}
+        rows = conn.execute("SELECT user_id, username FROM admins").fetchall()
+    stored = {
+        r["user_id"]
+        for r in rows
+        if r["user_id"] in ADMIN_STATIC_IDS
+        or (r["username"] or "").lower() in ADMIN_USERNAMES
+    }
     return stored | ADMIN_STATIC_IDS
 
 
+def former_admin_ids():
+    with closing(db()) as conn:
+        ids = {
+            r["user_id"]
+            for r in conn.execute("SELECT user_id FROM admins WHERE username IS NOT NULL")
+        }
+    return ids - admin_chat_ids()
+
+
+PARTICIPANT_COMMANDS = [
+    BotCommand("start", "Зареєструватися"),
+    BotCommand("me", "Моя анкета"),
+    BotCommand("edit", "Змінити анкету"),
+    BotCommand("whom", "Для кого я обираю книжку"),
+    BotCommand("leave", "Вийти з гри"),
+    BotCommand("help", "Допомога"),
+]
+ADMIN_COMMANDS = [
+    BotCommand("pairs", "👑 Хто кому дарує"),
+    BotCommand("resend", "👑 Повторно надіслати пари"),
+    BotCommand("reset", "👑 Очистити всі анкети"),
+] + PARTICIPANT_COMMANDS
+
+
+async def set_admin_menu(bot_, chat_id: int) -> None:
+    """Показує адмінські команди в меню «/» саме цього адміна."""
+    try:
+        await bot_.set_my_commands(ADMIN_COMMANDS, scope=BotCommandScopeChat(chat_id))
+    except TelegramError as e:
+        log.warning("Не вдалося встановити меню адміна %s: %s", chat_id, e)
+
+
 async def remember_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Запам'ятовує chat_id адмінів, щоб бот міг сам їм писати."""
+    """Запам'ятовує chat_id адмінів, щоб бот міг сам їм писати, і дає їм адмін-меню."""
     user = update.effective_user
     if is_admin(user):
         with closing(db()) as conn, conn:
-            conn.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (user.id,))
+            is_new = conn.execute(
+                "INSERT OR IGNORE INTO admins (user_id, username) VALUES (?, ?)",
+                (user.id, user.username),
+            ).rowcount > 0
+            conn.execute(
+                "UPDATE admins SET username = ? WHERE user_id = ?",
+                (user.username, user.id),
+            )
+        if is_new:
+            await set_admin_menu(context.bot, user.id)
 
 
 async def notify_admins(app: Application, text: str) -> None:
@@ -702,8 +753,12 @@ async def cmd_resend(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    nick = f"@{html.escape(user.username)}" if user.username else "немає"
     await update.message.reply_html(
-        f"Твій Telegram ID: <code>{update.effective_user.id}</code>"
+        f"Твій Telegram ID: <code>{user.id}</code>\n"
+        f"Нік: {nick}\n"
+        f"Адмін: {'так 👑' if is_admin(user) else 'ні'}"
     )
 
 
@@ -725,16 +780,16 @@ def schedule_jobs(app: Application) -> None:
 
 
 async def post_init(app: Application) -> None:
-    await app.bot.set_my_commands(
-        [
-            BotCommand("start", "Зареєструватися"),
-            BotCommand("me", "Моя анкета"),
-            BotCommand("edit", "Змінити анкету"),
-            BotCommand("whom", "Для кого я обираю книжку"),
-            BotCommand("leave", "Вийти з гри"),
-            BotCommand("help", "Допомога"),
-        ]
-    )
+    await app.bot.set_my_commands(PARTICIPANT_COMMANDS)
+    for chat_id in admin_chat_ids():
+        await set_admin_menu(app.bot, chat_id)
+    for chat_id in former_admin_ids():  # прибрали з ADMINS — прибираємо й меню
+        try:
+            await app.bot.delete_my_commands(scope=BotCommandScopeChat(chat_id))
+        except TelegramError:
+            pass
+        with closing(db()) as conn, conn:
+            conn.execute("DELETE FROM admins WHERE user_id = ?", (chat_id,))
 
     now = datetime.now(TZ)
     # Якщо бот був вимкнений у потрібний момент — надолужуємо одразу
