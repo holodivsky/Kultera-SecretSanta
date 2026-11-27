@@ -366,7 +366,10 @@ async def close_registration(app: Application) -> None:
         "🔒 <b>Реєстрацію закрито!</b>\n"
         f"О {DRAW_AT:%H:%M} учасниці отримають свої пари.\n\n" + pairs_text(),
     )
+    admins = admin_chat_ids()
     for p in unfinished_participants():
+        if p["user_id"] in admins:
+            continue  # адмін, який не бере участі, — не турбуємо
         try:
             await app.bot.send_message(
                 p["user_id"],
@@ -470,8 +473,9 @@ WISH_PROMPT = (
 
 DONE_TEXT = (
     "Дякую, записали твої побажання! 💛\n\n"
-    "Коли отримаєш ім'я своєї учасниці, обери для неї книжку українською. "
-    + KNYGOMAN
+    "Коли отримаєш ім’я своєї учасниці, обери для неї книжку українською. "
+    "Замовити можна на Knygoman ( https://knygoman.com/) — промокод KULTERA "
+    "дає знижку 5% 📚🎁"
 )
 
 
@@ -490,7 +494,7 @@ def profile_text(p) -> str:
 
 
 def admin_hint(user) -> str:
-    return "\n\n👑 Ти адмінка: /pairs — хто кому дарує" if is_admin(user) else ""
+    return "\n\n👑 Ти адмін: /pairs — хто кому дарує" if is_admin(user) else ""
 
 
 async def reply_closed(update: Update) -> None:
@@ -533,7 +537,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
     upsert_participant(user.id, user.username, step="name")
-    await update.message.reply_text(START_TEXT + admin_hint(user))
+    await update.message.reply_text(START_TEXT)
 
 
 async def cmd_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -596,9 +600,10 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
     if is_admin(update.effective_user):
         text += (
-            "\n\n👑 <b>Для адмінок:</b>\n"
+            "\n\n👑 <b>Для адмінів:</b>\n"
             "/pairs — хто кому дарує\n"
-            "/resend — повторно надіслати пари тим, кому не дійшло"
+            "/resend — повторно надіслати пари тим, кому не дійшло\n"
+            "/reset — очистити всі анкети (для тестів, до закриття)"
         )
     await update.message.reply_html(text)
 
@@ -652,7 +657,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 def admin_only(func):
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_admin(update.effective_user):
-            await update.message.reply_text("Ця команда лише для організаторок 🙂")
+            await update.message.reply_text("Ця команда лише для адмінів 🙂")
             return
         return await func(update, context)
 
@@ -663,6 +668,26 @@ def admin_only(func):
 async def cmd_pairs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     for chunk in split_message(pairs_text()):
         await update.message.reply_html(chunk)
+
+
+@admin_only
+async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Повністю очищає анкети й пари (для тестів). Лише до закриття реєстрації."""
+    if is_closed():
+        await update.message.reply_text("Реєстрацію вже закрито — очищати не можна.")
+        return
+    if not context.args or context.args[0].lower() not in ("так", "yes"):
+        await update.message.reply_html(
+            f"⚠️ Це видалить <b>усі анкети ({len(registered_participants())})</b> "
+            "і пари без можливості відновлення.\n\n"
+            "Якщо впевнений — надішли <code>/reset так</code>"
+        )
+        return
+    with closing(db()) as conn, conn:
+        conn.execute("DELETE FROM pairs")
+        conn.execute("DELETE FROM participants")
+    log.info("База очищена адміном %s", update.effective_user.id)
+    await update.message.reply_text("🧹 Готово: усі анкети й пари видалено.")
 
 
 @admin_only
@@ -745,6 +770,7 @@ def main() -> None:
         ("myid", cmd_myid),
         ("pairs", cmd_pairs),
         ("resend", cmd_resend),
+        ("reset", cmd_reset),
     ]:
         app.add_handler(CommandHandler(name, handler, filters=private))
     app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, on_text))
